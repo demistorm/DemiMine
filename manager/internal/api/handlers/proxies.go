@@ -1054,12 +1054,18 @@ func (h *ProxyHandler) ListFiles(w http.ResponseWriter, r *http.Request) {
 		var size int64
 		var modified string
 
-		if !isDir {
-			if info, err := entry.Info(); err == nil {
-			size = info.Size()
-			// real offset, not a fake "Z" — the frontend converts from this
-			modified = info.ModTime().Format(time.RFC3339)
+		// Stat (not DirEntry.Info) so linked items report the real file/folder
+		if info, err := os.Stat(filepath.Join(fullPath, name)); err == nil {
+			latest := info.ModTime()
+			if !info.IsDir() {
+				size = info.Size()
+			} else if t := latestModTime(filepath.Join(fullPath, name), 1); t.After(latest) {
+				// a folder's own mtime only bumps on direct add/remove, so dig
+				// for the newest change anywhere under it
+				latest = t
 			}
+			// real offset, not a fake "Z" — the frontend converts from this
+			modified = latest.Format(time.RFC3339)
 		}
 
 		files[i] = map[string]interface{}{
@@ -1349,6 +1355,12 @@ func (h *ProxyHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
+
+	// folders go out as a zip
+	if info, err := file.Stat(); err == nil && info.IsDir() {
+		serveDirAsZip(w, fullPath, filepath.Base(fullPath))
+		return
+	}
 
 	baseName := filepath.Base(fullPath)
 	ext := strings.ToLower(filepath.Ext(baseName))

@@ -7,7 +7,9 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatDate(dateStr: string, timezone: string): string {
+	if (!dateStr) return '-';
 	const date = new Date(dateStr);
+	if (isNaN(date.getTime())) return '-';
 	const datePart = date.toLocaleDateString('en-US', { timeZone: timezone });
 	const timePart = date.toLocaleTimeString('en-US', {
 		timeZone: timezone,

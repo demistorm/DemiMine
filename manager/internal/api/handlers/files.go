@@ -5,16 +5,135 @@ import (
 	"database/sql"
 	"encoding/json"
 	"io"
+	"log"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/demimine/manager/internal/config"
 	"github.com/go-chi/chi/v5"
 )
+
+// how deep we'll recurse through folders when walking links — legit server trees
+// never get near this, it's just a backstop against symlink loops
+const maxWalkDepth = 64
+
+// latestModTime returns the newest mtime of anything under path. A folder's own
+// mtime only bumps when entries are added/removed directly in it, so a change
+// two levels down would otherwise look stale. Links are followed so linked
+// items report the real file, and depth keeps symlink loops from spinning.
+func latestModTime(path string, depth int) time.Time {
+	if depth > maxWalkDepth {
+		return time.Time{}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return time.Time{}
+	}
+	latest := info.ModTime()
+	if !info.IsDir() {
+		return latest
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return latest
+	}
+	for _, e := range entries {
+		if t := latestModTime(filepath.Join(path, e.Name()), depth+1); t.After(latest) {
+			latest = t
+		}
+	}
+	return latest
+}
+
+// already-compressed formats — deflating these just burns CPU for nothing
+var zipStoreExts = map[string]bool{
+	".jar": true, ".zip": true, ".gz": true, ".tgz": true, ".bz2": true, ".xz": true,
+	".7z": true, ".rar": true, ".png": true, ".jpg": true, ".jpeg": true, ".gif": true,
+	".webp": true, ".ico": true, ".mca": true, ".mcr": true, ".dat": true,
+	".mp3": true, ".ogg": true, ".wav": true, ".mp4": true, ".webm": true,
+}
+
+func zipMethodFor(name string) uint16 {
+	if zipStoreExts[strings.ToLower(filepath.Ext(name))] {
+		return zip.Store
+	}
+	return zip.Deflate
+}
+
+// serveDirAsZip streams a folder to the client as <name>.zip, with the folder
+// itself as the top-level entry so it extracts into a single directory
+func serveDirAsZip(w http.ResponseWriter, diskPath, name string) {
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name + ".zip"}))
+
+	zw := zip.NewWriter(w)
+	if err := writeDirToZip(zw, diskPath, name, 0); err != nil {
+		log.Printf("folder download %s: %v", diskPath, err)
+	}
+	if err := zw.Close(); err != nil {
+		log.Printf("folder download %s: %v", diskPath, err)
+	}
+}
+
+// writeDirToZip adds everything under diskDir to zw with zipDir as the archive prefix.
+// Links are followed so linked items ship as real copies of the data.
+func writeDirToZip(zw *zip.Writer, diskDir, zipDir string, depth int) error {
+	if depth > maxWalkDepth {
+		return nil
+	}
+	entries, err := os.ReadDir(diskDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		diskPath := filepath.Join(diskDir, e.Name())
+		zipPath := zipDir + "/" + e.Name()
+		info, err := os.Stat(diskPath)
+		if err != nil {
+			continue // dangling link, nothing to add
+		}
+		if info.IsDir() {
+			dirHeader := &zip.FileHeader{Name: zipPath + "/", Modified: info.ModTime()}
+			dirHeader.SetMode(info.Mode())
+			if _, err := zw.CreateHeader(dirHeader); err != nil {
+				return err
+			}
+			if err := writeDirToZip(zw, diskPath, zipPath, depth+1); err != nil {
+				return err
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if err := addFileToZip(zw, diskPath, zipPath, info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func addFileToZip(zw *zip.Writer, diskPath, zipPath string, info os.FileInfo) error {
+	header := &zip.FileHeader{Name: zipPath, Method: zipMethodFor(zipPath), Modified: info.ModTime()}
+	header.SetMode(info.Mode())
+	out, err := zw.CreateHeader(header)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(diskPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(out, f)
+	return err
+}
 
 type FileUploadHandler struct {
 	db  *sql.DB

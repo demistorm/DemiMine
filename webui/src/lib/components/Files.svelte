@@ -710,9 +710,7 @@
 						{:else}
 							<button class="action-btn" on:click={() => copyLink(file)} title="Copy link (paste in another server to share)">🔗</button>
 						{/if}
-						{#if !effDir}
-							<button class="action-btn" on:click={() => downloadFile(file)} title="Download">⬇</button>
-						{/if}
+						<button class="action-btn" on:click={() => downloadFile(file)} title={effDir ? 'Download as zip' : 'Download'}>⬇</button>
 						<button class="action-btn" on:click={() => openRenameModal(file)} title="Rename">✎</button>
 						<button class="action-btn danger" on:click={() => deleteFile(file)} title={link ? 'Remove link' : 'Delete'}>🗑</button>
 					</span>
