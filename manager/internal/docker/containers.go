@@ -51,6 +51,40 @@ func ProxyMemoryLimitMB(ramMB int) int64 {
 	return int64(ramMB) + ProxyOverheadMB
 }
 
+// netMemoryMB pulls a container's effective memory usage out of a decoded
+// Docker stats payload, with reclaimable page cache subtracted — same math
+// `docker stats` shows. Raw memory_stats.usage is cgroup memory.current and
+// includes any file cache charged to the cgroup; the manager (no memory limit)
+// racks up gigabytes of it during backups (tar over servers/), which would
+// otherwise trip the RAM budget on every post-backup restart. Uses
+// inactive_file on cgroup v2 and falls back to total_inactive_file on v1.
+// ok is false when the payload has no usable memory numbers.
+func netMemoryMB(statsData map[string]interface{}) (int64, bool) {
+	memoryStats, ok := statsData["memory_stats"].(map[string]interface{})
+	if !ok {
+		return 0, false
+	}
+	usage, ok := memoryStats["usage"].(float64)
+	if !ok {
+		return 0, false
+	}
+
+	var inactiveFile int64
+	if s, ok := memoryStats["stats"].(map[string]interface{}); ok {
+		if v, ok := s["inactive_file"].(float64); ok {
+			inactiveFile = int64(v)
+		} else if v, ok := s["total_inactive_file"].(float64); ok {
+			inactiveFile = int64(v)
+		}
+	}
+
+	net := (int64(usage) - inactiveFile) / 1024 / 1024
+	if net < 0 {
+		net = 0
+	}
+	return net, true
+}
+
 // extra bind mount on top of the server dir — used for file links so a
 // linked path shows up as a real file/dir inside the container. HostPath is
 // what the docker daemon resolves; DiskPath is the manager-local path we can
@@ -422,17 +456,10 @@ func (c *Client) GetContainerMemoryUsage(ctx context.Context, containerName stri
 		return 0, fmt.Errorf("failed to decode container stats: %w", err)
 	}
 
-	memoryStats, ok := statsData["memory_stats"].(map[string]interface{})
+	usageMB, ok := netMemoryMB(statsData)
 	if !ok {
 		return 0, fmt.Errorf("memory_stats not found in container stats")
 	}
-
-	usage, ok := memoryStats["usage"].(float64)
-	if !ok {
-		return 0, fmt.Errorf("usage not found in memory_stats")
-	}
-
-	usageMB := int64(usage) / 1024 / 1024
 	return usageMB, nil
 }
 
@@ -456,17 +483,11 @@ func (c *Client) GetTotalDemimineMemoryUsage(ctx context.Context) (int64, error)
 		}
 		stats.Body.Close()
 
-		memoryStats, ok := statsData["memory_stats"].(map[string]interface{})
+		usageMB, ok := netMemoryMB(statsData)
 		if !ok {
 			continue
 		}
-
-		usage, ok := memoryStats["usage"].(float64)
-		if !ok {
-			continue
-		}
-
-		totalUsage += int64(usage) / 1024 / 1024
+		totalUsage += usageMB
 	}
 
 	return totalUsage, nil
